@@ -10,9 +10,15 @@
 (define-constant ERR-INSUFFICIENT-BALANCE (err u108))
 (define-constant ERR-INVALID-AMOUNT (err u109))
 (define-constant ERR-NO-PROFITS (err u110))
+(define-constant ERR-PENALTY-ACTIVE (err u111))
 
 (define-constant VOTING-PERIOD u1440)
 (define-constant PROPOSAL-THRESHOLD u50)
+(define-constant BONUS-STREAK-THRESHOLD u10)
+(define-constant PENALTY-THRESHOLD u5)
+(define-constant MAX-BONUS-MULTIPLIER u150)
+(define-constant PENALTY-MULTIPLIER u50)
+(define-constant PENALTY-DURATION u144)
 
 (define-data-var proposal-nonce uint u0)
 (define-data-var total-agents uint u0)
@@ -27,7 +33,11 @@
     deliveries-completed: uint,
     reputation-score: uint,
     last-claim-block: uint,
-    total-earned: uint
+    total-earned: uint,
+    success-streak: uint,
+    failure-count: uint,
+    penalty-end-block: uint,
+    performance-multiplier: uint
   }
 )
 
@@ -73,10 +83,26 @@
       deliveries-completed: u0,
       reputation-score: u100,
       last-claim-block: stacks-block-height,
-      total-earned: u0
+      total-earned: u0,
+      success-streak: u0,
+      failure-count: u0,
+      penalty-end-block: u0,
+      performance-multiplier: u100
     })
     (var-set total-agents (+ (var-get total-agents) u1))
     (ok true)
+  )
+)
+
+(define-private (calculate-bonus-multiplier (streak uint))
+  (if (>= streak BONUS-STREAK-THRESHOLD)
+    (let ((bonus-points (/ (* (- streak BONUS-STREAK-THRESHOLD) u5) u1)))
+      (if (> (+ u100 bonus-points) MAX-BONUS-MULTIPLIER)
+        MAX-BONUS-MULTIPLIER
+        (+ u100 bonus-points)
+      )
+    )
+    u100
   )
 )
 
@@ -84,11 +110,43 @@
   (let (
     (sender tx-sender)
     (agent-data (unwrap! (map-get? agents sender) ERR-NOT-REGISTERED))
+    (new-streak (+ (get success-streak agent-data) u1))
+    (new-multiplier (calculate-bonus-multiplier new-streak))
   )
+    (asserts! (> stacks-block-height (get penalty-end-block agent-data)) ERR-PENALTY-ACTIVE)
     (map-set agents sender (merge agent-data {
       deliveries-completed: (+ (get deliveries-completed agent-data) u1),
-      reputation-score: (+ (get reputation-score agent-data) u10)
+      reputation-score: (+ (get reputation-score agent-data) u10),
+      success-streak: new-streak,
+      failure-count: u0,
+      performance-multiplier: new-multiplier
     }))
+    (ok true)
+  )
+)
+
+(define-public (report-delivery-failure (agent principal))
+  (let (
+    (agent-data (unwrap! (map-get? agents agent) ERR-NOT-REGISTERED))
+    (new-failures (+ (get failure-count agent-data) u1))
+  )
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+    (if (>= new-failures PENALTY-THRESHOLD)
+      (map-set agents agent (merge agent-data {
+        success-streak: u0,
+        failure-count: new-failures,
+        penalty-end-block: (+ stacks-block-height PENALTY-DURATION),
+        performance-multiplier: PENALTY-MULTIPLIER,
+        reputation-score: (if (> (get reputation-score agent-data) u20)
+          (- (get reputation-score agent-data) u20)
+          u0
+        )
+      }))
+      (map-set agents agent (merge agent-data {
+        success-streak: u0,
+        failure-count: new-failures
+      }))
+    )
     (ok true)
   )
 )
@@ -180,13 +238,15 @@
     (total-deliveries (get-total-deliveries))
     (agent-deliveries (get deliveries-completed agent-data))
     (blocks-since-claim (- stacks-block-height (get last-claim-block agent-data)))
+    (multiplier (get performance-multiplier agent-data))
   )
     (asserts! (> total-pool u0) ERR-NO-PROFITS)
     (asserts! (> agent-deliveries u0) ERR-INVALID-AMOUNT)
     
     (let (
       (agent-share (/ (* total-pool agent-deliveries) total-deliveries))
-      (claimable (/ (* agent-share blocks-since-claim) VOTING-PERIOD))
+      (base-claimable (/ (* agent-share blocks-since-claim) VOTING-PERIOD))
+      (claimable (/ (* base-claimable multiplier) u100))
     )
       (asserts! (> claimable u0) ERR-INVALID-AMOUNT)
       (asserts! (>= total-pool claimable) ERR-INSUFFICIENT-BALANCE)
@@ -251,6 +311,47 @@
         votes-against: (get votes-against prop)
       })
       ERR-PROPOSAL-NOT-FOUND
+    )
+  )
+)
+
+(define-read-only (get-agent-performance (agent principal))
+  (let ((agent-data (map-get? agents agent)))
+    (match agent-data
+      data (ok {
+        success-streak: (get success-streak data),
+        failure-count: (get failure-count data),
+        performance-multiplier: (get performance-multiplier data),
+        penalty-end-block: (get penalty-end-block data),
+        is-penalized: (< stacks-block-height (get penalty-end-block data))
+      })
+      ERR-NOT-REGISTERED
+    )
+  )
+)
+
+(define-read-only (calculate-potential-earnings (agent principal))
+  (let ((agent-data (map-get? agents agent)))
+    (match agent-data
+      data (let (
+        (total-pool (var-get profit-pool))
+        (total-deliveries (get-total-deliveries))
+        (agent-deliveries (get deliveries-completed data))
+        (multiplier (get performance-multiplier data))
+        (blocks-since-claim (- stacks-block-height (get last-claim-block data)))
+      )
+        (if (and (> total-pool u0) (> agent-deliveries u0))
+          (let (
+            (agent-share (/ (* total-pool agent-deliveries) total-deliveries))
+            (base-claimable (/ (* agent-share blocks-since-claim) VOTING-PERIOD))
+            (claimable (/ (* base-claimable multiplier) u100))
+          )
+            (ok claimable)
+          )
+          (ok u0)
+        )
+      )
+      ERR-NOT-REGISTERED
     )
   )
 )
